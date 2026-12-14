@@ -10,6 +10,7 @@ App Android: [app-mpaz-tickets-reservas-de-espacios](https://github.com/BastianN
 - Maven 3.9 o superior
 - Proyecto de Firebase con Firestore
 - Archivo JSON de una cuenta de servicio (no subirlo a GitHub)
+- Uptimerobot
 
 ## Ejecutar en local (PowerShell)
 
