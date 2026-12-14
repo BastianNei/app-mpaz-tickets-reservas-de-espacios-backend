@@ -150,9 +150,6 @@ public class ApiController {
     public void deleteRequest(@PathVariable String id, Principal principal) {
         Map<String, Object> existing = firestore.get("solicitudes", id);
         assertOwnerOrInspector(existing, principal);
-        if (!hasRole(principal, "INSPECTORIA") && !"Pendiente".equals(existing.get("estado"))) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Solo puedes eliminar solicitudes pendientes");
-        }
         firestore.delete("solicitudes", id);
     }
 
@@ -230,7 +227,11 @@ public class ApiController {
                 .setContentType("application/pdf")
                 .setMetadata(Map.of("firebaseStorageDownloadTokens", downloadToken))
                 .build();
-        storage.create(blob, pdfBytes);
+        try {
+            storage.create(blob, pdfBytes);
+        } catch (com.google.cloud.storage.StorageException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Storage respondió " + e.getCode() + ": " + e.getMessage());
+        }
 
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("titulo", titulo.trim());
@@ -259,7 +260,6 @@ public class ApiController {
         }
         firestore.delete("documentos_pdf", id);
     }
-
 
     private static String normalize(String value) { return value == null ? "" : value.trim().toLowerCase(Locale.ROOT); }
 
