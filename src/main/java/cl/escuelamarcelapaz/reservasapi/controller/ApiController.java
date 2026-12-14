@@ -18,8 +18,6 @@ import java.util.*;
 import java.security.Principal;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import com.google.cloud.storage.BlobInfo;
-import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageOptions;
 
 @RestController
@@ -31,6 +29,10 @@ public class ApiController {
     private final JwtService jwtService;
     @org.springframework.beans.factory.annotation.Value("${firebase.storage-bucket:}")
     private String storageBucket;
+    // Render define RENDER_EXTERNAL_URL automáticamente
+    @org.springframework.beans.factory.annotation.Value("${RENDER_EXTERNAL_URL:https://app-mpaz-tickets-reservas-de-espacios.onrender.com}")
+    private String urlPublica;
+    private static final int TAMANO_PARTE = 700_000;
 
     public ApiController(FirestoreService firestore, PasswordEncoder passwordEncoder, JwtService jwtService) {
         this.firestore = firestore;
@@ -209,40 +211,47 @@ public class ApiController {
         if (file.isEmpty() || !"application/pdf".equalsIgnoreCase(file.getContentType())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Debes seleccionar un archivo PDF válido");
         }
-        if (file.getSize() > 20L * 1024 * 1024) {
-            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "El PDF no puede superar 20 MB");
+        if (file.getSize() > 5L * 1024 * 1024) {
+            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "El PDF no puede superar 5 MB");
         }
         byte[] pdfBytes = file.getBytes();
         if (pdfBytes.length < 5 || pdfBytes[0] != '%' || pdfBytes[1] != 'P' || pdfBytes[2] != 'D' || pdfBytes[3] != 'F' || pdfBytes[4] != '-') {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El archivo seleccionado no es un PDF válido");
         }
         if (titulo == null || titulo.isBlank()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El título es obligatorio");
-        if (storageBucket == null || storageBucket.isBlank()) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Falta configurar FIREBASE_STORAGE_BUCKET");
-        }
-        String objectName = "documentos_pdf/" + UUID.randomUUID() + ".pdf";
-        String downloadToken = UUID.randomUUID().toString();
-        Storage storage = StorageOptions.getDefaultInstance().getService();
-        BlobInfo blob = BlobInfo.newBuilder(storageBucket, objectName)
-                .setContentType("application/pdf")
-                .setMetadata(Map.of("firebaseStorageDownloadTokens", downloadToken))
-                .build();
-        try {
-            storage.create(blob, pdfBytes);
-        } catch (com.google.cloud.storage.StorageException e) {
-            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Storage respondió " + e.getCode() + ": " + e.getMessage());
+        // El PDF se guarda en Firestore en trozos (cada documento admite hasta 1 MB)
+        String id = UUID.randomUUID().toString();
+        String token = UUID.randomUUID().toString();
+        int partes = 0;
+        for (int inicio = 0; inicio < pdfBytes.length; inicio += TAMANO_PARTE) {
+            byte[] trozo = Arrays.copyOfRange(pdfBytes, inicio, Math.min(inicio + TAMANO_PARTE, pdfBytes.length));
+            firestore.put("documentos_pdf_partes", id + "_" + partes++,
+                    Map.of("datos", com.google.cloud.firestore.Blob.fromBytes(trozo)));
         }
 
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("titulo", titulo.trim());
         data.put("descripcion", descripcion.trim());
-        data.put("url", "https://firebasestorage.googleapis.com/v0/b/" + storageBucket + "/o/"
-                + URLEncoder.encode(objectName, StandardCharsets.UTF_8).replace("+", "%20")
-                + "?alt=media&token=" + downloadToken);
+        data.put("url", urlPublica + "/api/documentos/archivo/" + id + "?token=" + token);
+        data.put("token", token);
+        data.put("partes", partes);
         data.put("fechaSubida", Long.toString(System.currentTimeMillis()));
-        String id = firestore.create("documentos_pdf", data);
+        firestore.put("documentos_pdf", id, data);
         data.put("id", id);
         return data;
+    }
+
+    // Sin sesión porque lo abre el navegador: se protege con el token del enlace
+    @GetMapping(value = "/documentos/archivo/{id}", produces = "application/pdf")
+    public byte[] downloadDocument(@PathVariable String id, @RequestParam String token) throws java.io.IOException {
+        Map<String, Object> document = firestore.get("documentos_pdf", id);
+        if (!token.equals(document.get("token"))) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Enlace no válido");
+        var salida = new java.io.ByteArrayOutputStream();
+        for (int n = 0; n < ((Number) document.get("partes")).intValue(); n++) {
+            var parte = firestore.get("documentos_pdf_partes", id + "_" + n);
+            salida.write(((com.google.cloud.firestore.Blob) parte.get("datos")).toBytes());
+        }
+        return salida.toByteArray();
     }
 
     @DeleteMapping("/documentos/{id}")
@@ -257,6 +266,9 @@ public class ApiController {
                 String objectName = java.net.URLDecoder.decode(encodedObject, StandardCharsets.UTF_8);
                 StorageOptions.getDefaultInstance().getService().delete(storageBucket, objectName);
             } catch (RuntimeException ignored) { }
+        }
+        if (document.get("partes") instanceof Number partes) {
+            for (int n = 0; n < partes.intValue(); n++) firestore.delete("documentos_pdf_partes", id + "_" + n);
         }
         firestore.delete("documentos_pdf", id);
     }
